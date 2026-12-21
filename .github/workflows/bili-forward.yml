@@ -1,0 +1,51 @@
+name: B站动态转发到QQ群
+
+on:
+  schedule:
+    # GitHub 定时用 UTC；每 5 分钟跑一次
+    - cron: '*/5 * * * *'
+  workflow_dispatch:  # 允许手动触发，方便首次验证
+
+# 需要写权限，才能把去重状态 state.json 提交回仓库
+permissions:
+  contents: write
+
+jobs:
+  forward:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 拉取仓库（含上次的去重状态）
+        uses: actions/checkout@v4
+
+      - name: 安装 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: 安装依赖
+        run: pip install -r requirements.txt
+
+      - name: 拉取新动态并推送到 QQ 群
+        env:
+          QQ_APP_ID: ${{ secrets.QQ_APP_ID }}
+          QQ_APP_SECRET: ${{ secrets.QQ_APP_SECRET }}
+          QQ_GROUP_OPENID: ${{ secrets.QQ_GROUP_OPENID }}
+          BILI_UID: ${{ secrets.BILI_UID }}
+          RSSHUB_BASE: ${{ secrets.RSSHUB_BASE }}
+        run: python bili_qq_forward.py --once
+
+      - name: 把去重状态提交回仓库
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if [ ! -f state.json ]; then
+            echo "state.json 未生成（可能拉取失败），跳过提交"
+            exit 0
+          fi
+          git add state.json
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: update state [skip ci]"
+            git push
+          else
+            echo "状态无变化，跳过提交"
+          fi

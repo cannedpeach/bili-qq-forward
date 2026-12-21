@@ -1,0 +1,10 @@
+{
+  "app_id": "你的AppID",
+  "app_secret": "你的AppSecret",
+  "group_openid": "先用 --get-group-openid 获取",
+  "bili_uid": "目标UP主的纯数字UID",
+  "rsshub_base": "https://rsshub.app",
+  "poll_interval": 60,
+  "state_file": "state.json",
+  "send_url": true
+}
