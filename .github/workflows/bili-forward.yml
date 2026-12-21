@@ -1,7 +1,7 @@
 name: 抓取B站动态数据
 
-# 职责：每 5 分钟抓取 B 站动态，写入 dynamics.json 供 Cloudflare Worker 读取。
-# 消息发送（@ 回复 + 定时推送）由 Cloudflare Worker 负责，避免此处重复发消息。
+# 职责：每 5 分钟用 Playwright 真实浏览器抓取 B 站动态，写入 dynamics.json 供 Cloudflare Worker 读取。
+# 消息发送（@ 回复 + 定时推送）由 Cloudflare Worker 负责。
 
 on:
   schedule:
@@ -18,18 +18,21 @@ jobs:
       - name: 拉取仓库
         uses: actions/checkout@v4
 
-      - name: 安装 Python
-        uses: actions/setup-python@v5
+      - name: 安装 Node
+        uses: actions/setup-node@v4
         with:
-          python-version: '3.11'
+          node-version: '20'
 
       - name: 安装依赖
-        run: pip install requests
+        run: npm install playwright@1.49.1
+
+      - name: 安装 Chromium
+        run: npx playwright install --with-deps chromium
 
       - name: 抓取动态并写入 dynamics.json
         env:
           BILI_UID: ${{ secrets.BILI_UID }}
-        run: python fetch_bili.py
+        run: node fetch_bili.js
 
       - name: 提交 dynamics.json
         run: |
