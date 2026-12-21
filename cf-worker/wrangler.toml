@@ -1,0 +1,20 @@
+name = "bili-qq-forward"
+main = "index.js"
+compatibility_date = "2026-12-21"
+
+# Cron：每 5 分钟推送一次新动态（UTC 时间，*/5 表示每5分钟）
+[triggers]
+crons = ["*/5 * * * *"]
+
+# KV：存去重状态和群列表。部署前先创建 KV namespace 并把 id 填到下面
+[[kv_namespaces]]
+binding = "BILI_KV"
+id = "fb42a18373cf41db83ffd6ea9bee2738"
+
+# 密钥用 `wrangler secret put` 设置，不要写在这里：
+#   wrangler secret put APP_ID
+#   wrangler secret put APP_SECRET
+#   wrangler secret put BILI_UID
+# 可选：
+#   wrangler secret put RSSHUB_BASE   （默认 https://rsshub.app）
+#   wrangler secret put SEND_URL      （默认 true，设为 false 则不发链接）

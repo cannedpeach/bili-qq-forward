@@ -1,20 +1,21 @@
-name: B站动态转发到QQ群
+name: 抓取B站动态数据
+
+# 职责：每 5 分钟抓取 B 站动态，写入 dynamics.json 供 Cloudflare Worker 读取。
+# 消息发送（@ 回复 + 定时推送）由 Cloudflare Worker 负责，避免此处重复发消息。
 
 on:
   schedule:
-    # GitHub 定时用 UTC；每 5 分钟跑一次
     - cron: '*/5 * * * *'
-  workflow_dispatch:  # 允许手动触发，方便首次验证
+  workflow_dispatch:
 
-# 需要写权限，才能把去重状态 state.json 提交回仓库
 permissions:
   contents: write
 
 jobs:
-  forward:
+  fetch:
     runs-on: ubuntu-latest
     steps:
-      - name: 拉取仓库（含上次的去重状态）
+      - name: 拉取仓库
         uses: actions/checkout@v4
 
       - name: 安装 Python
@@ -23,29 +24,21 @@ jobs:
           python-version: '3.11'
 
       - name: 安装依赖
-        run: pip install -r requirements.txt
+        run: pip install requests
 
-      - name: 拉取新动态并推送到 QQ 群
+      - name: 抓取动态并写入 dynamics.json
         env:
-          QQ_APP_ID: ${{ secrets.QQ_APP_ID }}
-          QQ_APP_SECRET: ${{ secrets.QQ_APP_SECRET }}
-          QQ_GROUP_OPENID: ${{ secrets.QQ_GROUP_OPENID }}
           BILI_UID: ${{ secrets.BILI_UID }}
-          RSSHUB_BASE: ${{ secrets.RSSHUB_BASE }}
-        run: python bili_qq_forward.py --once
+        run: python fetch_bili.py
 
-      - name: 把去重状态提交回仓库
+      - name: 提交 dynamics.json
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          if [ ! -f state.json ]; then
-            echo "state.json 未生成（可能拉取失败），跳过提交"
-            exit 0
-          fi
-          git add state.json
+          git add dynamics.json
           if ! git diff --cached --quiet; then
-            git commit -m "chore: update state [skip ci]"
+            git commit -m "chore: update dynamics [skip ci]"
             git push
           else
-            echo "状态无变化，跳过提交"
+            echo "动态无变化，跳过提交"
           fi

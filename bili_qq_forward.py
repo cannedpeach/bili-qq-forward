@@ -266,6 +266,211 @@ def format_message(entry: dict, send_url: bool) -> str:
     return "\n".join(parts)
 
 
+def fetch_entries(cfg: dict) -> list[dict]:
+    """抓取指定 UP 主的全部动态（旧->新）。"""
+    uid = str(cfg["bili_uid"]).strip()
+    if not uid.isdigit():
+        raise RuntimeError("bili_uid 必须是纯数字（space.bilibili.com/数字）")
+    base = cfg.get("rsshub_base", "https://rsshub.app").rstrip("/")
+    rss_url = f"{base}/bilibili/user/dynamic/{uid}"
+    resp = requests.get(
+        rss_url, timeout=20, headers={"User-Agent": "Mozilla/5.0 bili-qq-forward"}
+    )
+    resp.raise_for_status()
+    return parse_feed(resp.content)
+
+
+def fetch_latest(cfg: dict) -> dict | None:
+    """抓取指定 UP 主的最新一条动态。"""
+    entries = fetch_entries(cfg)
+    return entries[-1] if entries else None
+
+
+def send_entry(bot: QQBot, group_openid: str, entry: dict, send_url: bool) -> None:
+    """发送一条动态，URL 被拒时自动降级为不带链接重发。"""
+    text = format_message(entry, send_url)
+    try:
+        bot.send_group_text(group_openid, text)
+    except Exception as exc:
+        if "40054010" in str(exc) and send_url:
+            bot.send_group_text(group_openid, format_message(entry, False))
+        else:
+            raise
+
+
+def load_groups(path: Path) -> set[str]:
+    if path.exists():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            return set(data.get("groups", []))
+        except (json.JSONDecodeError, OSError):
+            pass
+    return set()
+
+
+def save_groups(path: Path, groups: set[str]) -> None:
+    path.write_text(
+        json.dumps({"groups": sorted(groups)}, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+
+def serve(cfg: dict) -> None:
+    """常驻模式（两功能并存）：
+    1) 任意群 @ 机器人 -> 在该群回复此账号的最新动态；
+    2) 定时把新动态推送到机器人所在的所有群（群列表从事件自动收集）。
+    """
+    if websocket is None:
+        raise RuntimeError("请先安装依赖: pip install websocket-client")
+    uid = str(cfg["bili_uid"]).strip()
+    if not uid.isdigit():
+        raise RuntimeError("bili_uid 必须是纯数字（space.bilibili.com/数字）")
+
+    send_url = cfg.get("send_url", True)
+    poll_interval = int(cfg.get("poll_interval", 300))
+    bot = QQBot(cfg["app_id"], cfg["app_secret"])
+
+    groups_path = CONFIG_PATH.parent / "groups.json"
+    state_path = Path(cfg.get("state_file", "state.json"))
+    if not state_path.is_absolute():
+        state_path = CONFIG_PATH.parent / state_path
+    groups = load_groups(groups_path)
+    # 把配置里已有的群作为初始群，避免重新 @ 才能收到定时推送
+    if cfg.get("group_openid"):
+        groups.add(str(cfg["group_openid"]).strip())
+        save_groups(groups_path, groups)
+    state = load_state(state_path)
+
+    # 首次：只记录历史动态，不推送（防刷屏）
+    if not state.get("initialized"):
+        try:
+            entries = fetch_entries(cfg)
+            state["seen_ids"] = [e["id"] for e in entries][:200]
+            state["initialized"] = True
+            save_state(state_path, state)
+            print(f"[i] 首次启动：记录 {len(entries)} 条历史动态，不推送")
+        except Exception as exc:
+            print(f"[!] 初始化拉取失败: {exc}")
+
+    print(f"[i] 常驻模式已启动：@ 回复最新动态 + 每 {poll_interval}s 推送新动态")
+    print(f"[i] 已记录群数: {len(groups)}；按 Ctrl+C 退出\n")
+
+    def push_new() -> None:
+        """拉取新动态并推送到所有已知群。"""
+        if not groups:
+            return
+        try:
+            entries = fetch_entries(cfg)
+        except Exception as exc:
+            print(f"[!] 定时拉取失败: {exc}")
+            return
+        seen = set(state["seen_ids"])
+        fresh = [e for e in entries if e["id"] and e["id"] not in seen]
+        for entry in fresh:
+            for gid in list(groups):
+                try:
+                    send_entry(bot, gid, entry, send_url)
+                    print(f"[+] 推送 {entry['title'][:30]} -> 群 {gid[:8]}...")
+                except Exception as exc:
+                    print(f"[!] 推送到群 {gid[:8]}... 失败: {exc}")
+            state["seen_ids"] = [entry["id"]] + state["seen_ids"]
+            state["seen_ids"] = state["seen_ids"][:200]
+            save_state(state_path, state)
+
+    while True:
+        ws = None
+        try:
+            url = bot.gateway_url()
+            ws = websocket.create_connection(url, timeout=10)
+            hello = json.loads(ws.recv())
+            interval = (
+                hello["d"]["heartbeat_interval"] / 1000
+                if hello.get("op") == 10
+                else 45.0
+            )
+            ws.send(
+                json.dumps(
+                    {
+                        "op": 2,
+                        "d": {
+                            "token": f"QQBot {bot.get_token()}",
+                            "intents": INTENTS_GROUP_AND_C2C,
+                            "shard": [0, 1],
+                            "properties": {
+                                "$os": "windows",
+                                "$browser": "bili_qq_forward",
+                                "$device": "bili_qq_forward",
+                            },
+                        },
+                    }
+                )
+            )
+            last_seq = None
+            last_heartbeat = time.time()
+            last_push = time.time()
+            print("[i] 已连接网关，等待群内 @ ...")
+            while True:
+                now = time.time()
+                if now - last_heartbeat >= interval:
+                    ws.send(json.dumps({"op": 1, "d": last_seq}))
+                    last_heartbeat = now
+                if now - last_push >= poll_interval:
+                    push_new()
+                    last_push = time.time()
+
+                ws.settimeout(1.0)
+                try:
+                    raw = ws.recv()
+                except websocket.WebSocketTimeoutException:
+                    continue
+                payload = json.loads(raw)
+                if payload.get("s") is not None:
+                    last_seq = payload["s"]
+                op = payload.get("op")
+                if op == 0 and payload.get("t") in (
+                    "GROUP_AT_MESSAGE_CREATE", "GROUP_ADD_ROBOT"
+                ):
+                    d = payload.get("d") or {}
+                    gid = d.get("group_openid")
+                    if not gid:
+                        continue
+                    if gid not in groups:  # 记录新群，供定时推送使用
+                        groups.add(gid)
+                        save_groups(groups_path, groups)
+                        print(f"[i] 记录新群 {gid[:8]}...（共 {len(groups)} 个）")
+                    if payload.get("t") != "GROUP_AT_MESSAGE_CREATE":
+                        continue
+                    print(f"[i] 收到 @（群 {gid[:8]}...），正在抓取最新动态")
+                    try:
+                        entry = fetch_latest(cfg)
+                        if entry is None:
+                            bot.send_group_text(gid, "暂时没抓到动态，请稍后再试")
+                        else:
+                            send_entry(bot, gid, entry, send_url)
+                        print(f"[+] 已回复群 {gid[:8]}...")
+                    except Exception as exc:
+                        print(f"[!] 回复失败: {exc}")
+                        try:
+                            bot.send_group_text(gid, "抓取动态失败，请稍后再试")
+                        except Exception:
+                            pass
+                elif op == 7:  # 服务端要求重连
+                    print("[i] 服务端要求重连")
+                    break
+        except KeyboardInterrupt:
+            print("\n[i] 已退出")
+            return
+        except Exception as exc:
+            print(f"[!] 连接异常: {exc}；5 秒后重连")
+        finally:
+            if ws is not None:
+                try:
+                    ws.close()
+                except Exception:
+                    pass
+        time.sleep(5)
+
+
 def run(cfg: dict, once: bool = False) -> None:
     uid = str(cfg["bili_uid"]).strip()
     if not uid.isdigit():
@@ -324,6 +529,7 @@ def main() -> None:
     parser.add_argument("--get-group-openid", action="store_true", help="监听事件获取群 openid")
     parser.add_argument("--test", action="store_true", help="发一条测试消息")
     parser.add_argument("--once", action="store_true", help="只跑一轮就退出（供 GitHub Actions 定时调用）")
+    parser.add_argument("--serve", action="store_true", help="常驻模式：任意群 @ 机器人回复该账号最新动态")
     parser.add_argument("--timeout", type=int, default=180, help="监听群事件的秒数")
     args = parser.parse_args()
 
@@ -339,6 +545,11 @@ def main() -> None:
             raise SystemExit("请先运行 --get-group-openid 获取 group_openid")
         bot = QQBot(cfg["app_id"], cfg["app_secret"])
         print(bot.send_group_text(cfg["group_openid"], "B站动态转发机器人测试消息"))
+        return
+    if args.serve:
+        if not cfg.get("bili_uid"):
+            raise SystemExit("请先配置 bili_uid")
+        serve(cfg)
         return
     if not cfg.get("group_openid") or not cfg.get("bili_uid"):
         raise SystemExit("请先配置 group_openid 和 bili_uid")
